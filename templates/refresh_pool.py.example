@@ -27,7 +27,8 @@ Usage:
   python3 refresh_pool.py            # daemon loop
   python3 refresh_pool.py --dry-run  # fetch + probe + verify, print summary, write nothing
 
-Requires: python3 (stdlib only), curl, a Mihomo build with type: openvpn support.
+Requires: python3 (stdlib only), curl, Mihomo >= v1.19.25 with type: openvpn (tested v1.19.35;
+v1.19.27 had an OpenVPN TCP-traffic timeout bug, avoid it). No Docker and no TUN device needed.
 Config: homeline.env next to this script (see homeline.env.example). Environment wins.
 """
 import base64
@@ -81,6 +82,10 @@ HOT_STANDBY_DEPTH = int(env("HOMELINE_HOT_STANDBY_DEPTH", "8"))
 PRECHECK_TOP = int(env("HOMELINE_PRECHECK_TOP", "35"))
 ALLOW_SOFTETHER = env("HOMELINE_ALLOW_SOFTETHER", "0") == "1"
 CDN_OFFLOAD = env("HOMELINE_CDN_OFFLOAD", "0") == "1"
+# Rank verified nodes whose exit ip-api does NOT flag as proxy ahead of flagged ones (not a drop).
+PREFER_CLEAN = env("HOMELINE_PREFER_CLEAN", "1") == "1"
+# How many handshake-alive candidates per country go to the post-connect check (default 2x depth).
+VERIFY_TOP = int(env("HOMELINE_VERIFY_TOP", str(2 * int(env("HOMELINE_HOT_STANDBY_DEPTH", "8")))))
 SOFTETHER_PREFIXES = ("219.100.37.",)  # AS36599, VPN Gate operator space, not consumer broadband
 
 # Countries: code -> loopback SOCKS port that your ingress relays to.
@@ -276,15 +281,22 @@ rules:
             detail["error"] = "socks_not_ready"
             return False, detail
         time.sleep(2.5)
-        try:
-            out = subprocess.check_output(
-                ["curl", "-sS", "--connect-timeout", "10",
-                 "--max-time", str(max(8, timeout_s - 12)),
-                 "-x", f"socks5h://127.0.0.1:{socks_port}", "https://ipinfo.io/json"],
-                stderr=subprocess.STDOUT, text=True)
-            info = json.loads(out)
-        except Exception as e:
-            detail["error"] = f"exit_probe_fail:{str(e)[:80]}"
+        info, last_err = None, ""
+        # The OpenVPN handshake inside mihomo can take longer than the first probe; retry once.
+        for attempt in range(2):
+            try:
+                out = subprocess.check_output(
+                    ["curl", "-sS", "--connect-timeout", "10",
+                     "--max-time", str(max(10, timeout_s - 10)),
+                     "-x", f"socks5h://127.0.0.1:{socks_port}", "https://ipinfo.io/json"],
+                    stderr=subprocess.STDOUT, text=True)
+                info = json.loads(out)
+                break
+            except Exception as e:
+                last_err = getattr(e, "output", "") or str(e)
+                time.sleep(2)
+        if info is None:
+            detail["error"] = f"exit_probe_fail:{str(last_err).strip()[:80]}"
             return False, detail
         cc = (info.get("country") or "").upper()
         detail["country"] = cc
@@ -299,6 +311,8 @@ rules:
                 headers={"User-Agent": "Mozilla/5.0"}), timeout=8).read().decode("utf-8", "replace")
             api = json.loads(raw)
             detail["hosting"] = api.get("hosting")
+            detail["proxy_flag"] = api.get("proxy")
+            detail["exit_ip"] = qip
             if api.get("hosting") is True:
                 detail["error"] = "hosting_true"
                 return False, detail
@@ -342,7 +356,8 @@ def select_pools():
         print("[verify] no OpenVPN material from API; cannot verify, pools stay empty")
         return {c: [] for c in COUNTRIES}, alive
 
-    jobs = [(c, d) for c in COUNTRIES for d in alive[c][:HOT_STANDBY_DEPTH]]
+    # Check more than HOT_STANDBY_DEPTH so a few failures do not shrink the pool.
+    jobs = [(c, d) for c in COUNTRIES for d in alive[c][:VERIFY_TOP]]
 
     def job(item):
         c, d = item
@@ -355,9 +370,11 @@ def select_pools():
             print(f"[verify] {'PASS' if ok else 'DROP'} {c} {d['ip']}:{d['port']} "
                   f"ms={d['ms']} {json.dumps(detail, ensure_ascii=False)[:200]}")
             if ok:
-                verified[c].append(d)
+                verified[c].append(dict(d, proxy_flag=detail.get("proxy_flag")))
     for c in COUNTRIES:
-        verified[c].sort(key=lambda d: (d["ms"], -d["speed"]))
+        verified[c].sort(key=lambda d: ((PREFER_CLEAN and d.get("proxy_flag") is True), d["ms"], -d["speed"]))
+        clean = sum(1 for d in verified[c] if d.get("proxy_flag") is False)
+        print(f"[verify] {c}: verified={len(verified[c])} ip-api-clean={clean}")
         verified[c] = verified[c][:HOT_STANDBY_DEPTH]
         if len(verified[c]) < 2:
             print(f"[verify] sparse {c}: verified={len(verified[c])} handshake_alive={len(alive[c])}")
@@ -482,7 +499,9 @@ def main():
     if "--dry-run" in args:
         verified, alive = select_pools()
         print(json.dumps({"handshake_alive": {c: len(v) for c, v in alive.items()},
-                          "verified": {c: len(v) for c, v in verified.items()}}))
+                          "verified": {c: len(v) for c, v in verified.items()},
+                          "ip_api_clean": {c: sum(1 for d in v if d.get("proxy_flag") is False)
+                                           for c, v in verified.items()}}))
         return
     if "--init" in args:
         info, _ = build_runtime()

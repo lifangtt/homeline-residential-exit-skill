@@ -1,0 +1,16 @@
+# Runs refresh_pool.py as a daemon: refresh every 900 s (180 s when a country is sparse),
+# rewrites runtime.yaml and hot-reloads mihomo via its 127.0.0.1 controller.
+[Unit]
+Description=Homeline pool refresh (VPN Gate API -> verified mihomo runtime)
+After=mihomo-homeline.service
+Requires=mihomo-homeline.service
+
+[Service]
+ExecStartPre=/usr/bin/python3 /opt/mihomo-homeline/refresh_pool.py --init
+ExecStart=/usr/bin/python3 /opt/mihomo-homeline/refresh_pool.py
+Restart=always
+RestartSec=30
+WorkingDirectory=/opt/mihomo-homeline
+
+[Install]
+WantedBy=multi-user.target

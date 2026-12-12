@@ -1,0 +1,16 @@
+# Docker-free runtime: one mihomo process holds every country's OpenVPN pool (userspace, no TUN).
+# Tested 2026-12-12 with mihomo v1.19.35: 8 OpenVPN proxies (JP 4 + KR 4) ~47 MB RSS.
+[Unit]
+Description=Homeline mihomo (VPN Gate OpenVPN pools, loopback SOCKS per country)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/mihomo -d /opt/mihomo-homeline -f /opt/mihomo-homeline/runtime.yaml
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
